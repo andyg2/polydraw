@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PolyDraw</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: #1a1a2e;
+      overflow: hidden;
+      font-family: Arial, sans-serif;
+    }
+
+    canvas {
+      display: block;
+      cursor: crosshair;
+    }
+
+    #context-menu {
+      display: none;
+      position: absolute;
+      background: #16213e;
+      border: 1px solid #0f3460;
+      border-radius: 6px;
+      padding: 4px 0;
+      min-width: 160px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+      z-index: 100;
+    }
+
+    #context-menu .menu-item {
+      padding: 8px 16px;
+      color: #e0e0e0;
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    #context-menu .menu-item:hover {
+      background: #0f3460;
+    }
+
+    #context-menu .menu-separator {
+      height: 1px;
+      background: #0f3460;
+      margin: 4px 0;
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="context-menu"></div>
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const contextMenu = document.getElementById('context-menu');
+
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+    window.addEventListener('resize', () => {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+      draw();
+    });
+
+    // --- State ---
+    const MARKER_RADIUS = 7;
+    const CLOSE_THRESHOLD = 12;
+    const MIN_MARKERS = 3;
+
+    const bgImage = new Image();
+    bgImage.src = 'test.jpg';
+    bgImage.onload = () => draw();
+
+    let polygons = [];         // completed polygons: [{ points: [{x,y},...], color, fillColor }]
+    let currentPoints = [];    // points of polygon being drawn
+    let dragging = null;       // { type: 'polygon'|'marker', polyIdx, markerIdx?, offsetX?, offsetY?, startPoints? }
+    let hoveredMarker = null;  // { polyIdx, markerIdx }
+    let hoveredPolygon = null; // polyIdx
+    let contextTarget = null;  // { polyIdx, x, y }
+
+    // Configurable context menu actions for polygons
+    const menuActions = [
+      { label: 'Delete Polygon', action: (polyIdx) => { polygons.splice(polyIdx, 1); draw(); } },
+      {
+        label: 'Change Fill Color', action: (polyIdx) => {
+          const color = prompt('Enter fill color (e.g. rgba(255,0,0,0.3) or #ff0000):', polygons[polyIdx].fillColor);
+          if (color) { polygons[polyIdx].fillColor = color; draw(); }
+        }
+      },
+      {
+        label: 'Change Stroke Color', action: (polyIdx) => {
+          const color = prompt('Enter stroke color:', polygons[polyIdx].color);
+          if (color) { polygons[polyIdx].color = color; draw(); }
+        }
+      },
+      {
+        label: 'Duplicate Polygon', action: (polyIdx) => {
+          const p = polygons[polyIdx];
+          polygons.push({
+            points: p.points.map(pt => ({ x: pt.x + 20, y: pt.y + 20 })),
+            color: p.color,
+            fillColor: p.fillColor
+          });
+          draw();
+        }
+      },
+      {
+        label: 'Bring to Front', action: (polyIdx) => {
+          const p = polygons.splice(polyIdx, 1)[0];
+          polygons.push(p);
+          draw();
+        }
+      },
+      {
+        label: 'Send to Back', action: (polyIdx) => {
+          const p = polygons.splice(polyIdx, 1)[0];
+          polygons.unshift(p);
+          draw();
+        }
+      },
+    ];
+
+    // --- Helpers ---
+    function dist(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function pointInPolygon(px, py, points) {
+      let inside = false;
+      for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+        const xi = points[i].x, yi = points[i].y;
+        const xj = points[j].x, yj = points[j].y;
+        if ((yi > py) !== (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    }
+
+    function randomColor() {
+      const h = Math.random() * 360 | 0;
+      return { stroke: `hsl(${h},70%,55%)`, fill: `hsla(${h},70%,55%,0.15)` };
+    }
+
+    function findMarkerAt(x, y) {
+      // Search top-down (last polygon is on top)
+      for (let i = polygons.length - 1; i >= 0; i--) {
+        for (let j = 0; j < polygons[i].points.length; j++) {
+          if (dist({ x, y }, polygons[i].points[j]) <= MARKER_RADIUS + 2) {
+            return { polyIdx: i, markerIdx: j };
+          }
+        }
+      }
+      return null;
+    }
+
+    function findPolygonAt(x, y) {
+      for (let i = polygons.length - 1; i >= 0; i--) {
+        if (pointInPolygon(x, y, polygons[i].points)) return i;
+      }
+      return null;
+    }
+
+    function distToSegment(px, py, ax, ay, bx, by) {
+      const dx = bx - ax, dy = by - ay;
+      const lenSq = dx * dx + dy * dy;
+      let t = lenSq === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / lenSq;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    }
+
+    const EDGE_THRESHOLD = 8;
+
+    function findEdgeAt(x, y) {
+      for (let i = polygons.length - 1; i >= 0; i--) {
+        const pts = polygons[i].points;
+        for (let j = 0; j < pts.length; j++) {
+          const k = (j + 1) % pts.length;
+          if (distToSegment(x, y, pts[j].x, pts[j].y, pts[k].x, pts[k].y) <= EDGE_THRESHOLD) {
+            return { polyIdx: i, afterIdx: j };
+          }
+        }
+      }
+      return null;
+    }
+
+    // --- Drawing ---
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Draw background image
+      if (bgImage.complete && bgImage.naturalWidth) {
+        ctx.drawImage(bgImage, 0, 0, canvas.width, canvas.height);
+      } else {
+        // Fallback grid dots when no image loaded
+        ctx.fillStyle = 'rgba(255,255,255,0.04)';
+        for (let x = 0; x < canvas.width; x += 30) {
+          for (let y = 0; y < canvas.height; y += 30) {
+            ctx.fillRect(x, y, 1, 1);
+          }
+        }
+      }
+
+      // Draw completed polygons
+      polygons.forEach((poly, pi) => {
+        const pts = poly.points;
+        if (pts.length < 2) return;
+
+        // Fill
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+        ctx.fillStyle = poly.fillColor;
+        ctx.fill();
+
+        // Stroke
+        ctx.strokeStyle = poly.color;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Markers
+        pts.forEach((pt, mi) => {
+          const isHovered = hoveredMarker && hoveredMarker.polyIdx === pi && hoveredMarker.markerIdx === mi;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, MARKER_RADIUS, 0, Math.PI * 2);
+          ctx.fillStyle = isHovered ? '#ffffff' : poly.color;
+          ctx.fill();
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        });
+      });
+
+      // Draw polygon in progress
+      if (currentPoints.length > 0) {
+        ctx.beginPath();
+        ctx.moveTo(currentPoints[0].x, currentPoints[0].y);
+        for (let i = 1; i < currentPoints.length; i++) {
+          ctx.lineTo(currentPoints[i].x, currentPoints[i].y);
+        }
+        ctx.strokeStyle = '#ff4444';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Markers
+        currentPoints.forEach((pt, i) => {
+          // Dark outline for contrast on any background
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, MARKER_RADIUS + 2, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(0,0,0,0.5)';
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, MARKER_RADIUS, 0, Math.PI * 2);
+          ctx.fillStyle = i === 0 ? '#00ff88' : '#ff4444';
+          ctx.fill();
+          ctx.strokeStyle = '#000';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        });
+      }
+    }
+
+    // --- Context Menu ---
+    function showContextMenu(x, y, polyIdx) {
+      contextTarget = { polyIdx, x, y };
+      contextMenu.innerHTML = '';
+      menuActions.forEach((item, idx) => {
+        if (item === 'separator') {
+          const sep = document.createElement('div');
+          sep.className = 'menu-separator';
+          contextMenu.appendChild(sep);
+        } else {
+          const el = document.createElement('div');
+          el.className = 'menu-item';
+          el.textContent = item.label;
+          el.addEventListener('click', () => {
+            const pi = contextTarget.polyIdx;
+            hideContextMenu();
+            item.action(pi);
+          });
+          contextMenu.appendChild(el);
+        }
+      });
+
+      // Position, keep on screen
+      contextMenu.style.display = 'block';
+      const menuW = contextMenu.offsetWidth;
+      const menuH = contextMenu.offsetHeight;
+      contextMenu.style.left = (x + menuW > window.innerWidth ? x - menuW : x) + 'px';
+      contextMenu.style.top = (y + menuH > window.innerHeight ? y - menuH : y) + 'px';
+    }
+
+    function hideContextMenu() {
+      contextMenu.style.display = 'none';
+      contextTarget = null;
+    }
+
+    // --- Events ---
+    canvas.addEventListener('mousedown', (e) => {
+      hideContextMenu();
+      const x = e.clientX, y = e.clientY;
+
+      // Right click - context menu on polygon
+      if (e.button === 2) {
+        const pi = findPolygonAt(x, y);
+        if (pi !== null) {
+          showContextMenu(x, y, pi);
+        }
+        return;
+      }
+
+      if (e.button !== 0) return;
+
+      // Ctrl+click on marker - delete marker
+      if (e.ctrlKey) {
+        const m = findMarkerAt(x, y);
+        if (m) {
+          const poly = polygons[m.polyIdx];
+          if (poly.points.length > MIN_MARKERS) {
+            poly.points.splice(m.markerIdx, 1);
+            hoveredMarker = null;
+            draw();
+          }
+          return;
+        }
+      }
+
+      // Check if clicking a marker of a completed polygon (start drag marker)
+      const marker = findMarkerAt(x, y);
+      if (marker) {
+        dragging = {
+          type: 'marker',
+          polyIdx: marker.polyIdx,
+          markerIdx: marker.markerIdx
+        };
+        return;
+      }
+
+      // Check if clicking on an edge of a completed polygon (add node)
+      const edge = findEdgeAt(x, y);
+      if (edge) {
+        polygons[edge.polyIdx].points.splice(edge.afterIdx + 1, 0, { x, y });
+        dragging = {
+          type: 'marker',
+          polyIdx: edge.polyIdx,
+          markerIdx: edge.afterIdx + 1
+        };
+        draw();
+        return;
+      }
+
+      // Check if clicking inside a completed polygon (start drag polygon)
+      const polyIdx = findPolygonAt(x, y);
+      if (polyIdx !== null) {
+        const pts = polygons[polyIdx].points;
+        dragging = {
+          type: 'polygon',
+          polyIdx,
+          offsetX: x,
+          offsetY: y,
+          startPoints: pts.map(p => ({ x: p.x, y: p.y }))
+        };
+        return;
+      }
+
+      // Drawing mode - place marker
+      if (currentPoints.length >= 3 && dist({ x, y }, currentPoints[0]) <= CLOSE_THRESHOLD) {
+        // Close the polygon
+        const c = randomColor();
+        polygons.push({
+          points: [...currentPoints],
+          color: c.stroke,
+          fillColor: c.fill
+        });
+        currentPoints = [];
+        draw();
+        return;
+      }
+
+      currentPoints.push({ x, y });
+      draw();
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      const x = e.clientX, y = e.clientY;
+
+      if (dragging) {
+        if (dragging.type === 'marker') {
+          polygons[dragging.polyIdx].points[dragging.markerIdx] = { x, y };
+        } else if (dragging.type === 'polygon') {
+          const dx = x - dragging.offsetX;
+          const dy = y - dragging.offsetY;
+          const pts = polygons[dragging.polyIdx].points;
+          dragging.startPoints.forEach((sp, i) => {
+            pts[i].x = sp.x + dx;
+            pts[i].y = sp.y + dy;
+          });
+        }
+        draw();
+        return;
+      }
+
+      // Update cursor and hover state
+      const m = findMarkerAt(x, y);
+      if (m) {
+        hoveredMarker = m;
+        hoveredPolygon = null;
+        canvas.style.cursor = e.ctrlKey ? 'pointer' : 'grab';
+      } else {
+        hoveredMarker = null;
+        const pi = findPolygonAt(x, y);
+        if (pi !== null) {
+          hoveredPolygon = pi;
+          canvas.style.cursor = 'move';
+        } else {
+          hoveredPolygon = null;
+          canvas.style.cursor = currentPoints.length > 0 ? 'crosshair' : 'crosshair';
+        }
+      }
+      draw();
+    });
+
+    canvas.addEventListener('mouseup', () => {
+      dragging = null;
+    });
+
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    document.addEventListener('click', (e) => {
+      if (!contextMenu.contains(e.target)) hideContextMenu();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (currentPoints.length > 0) {
+          currentPoints = [];
+          draw();
+        }
+        hideContextMenu();
+      }
+    });
+
+    draw();
+  </script>
+</body>
+
+</html>
