@@ -79,6 +79,53 @@
     bgImage.src = 'test.jpg';
     bgImage.onload = () => draw();
 
+    // Image display rect (contain fit) - updated each draw
+    let imgRect = { x: 0, y: 0, w: 0, h: 0 };
+
+    function calcImageRect() {
+      if (!bgImage.complete || !bgImage.naturalWidth) return null;
+      const iw = bgImage.naturalWidth, ih = bgImage.naturalHeight;
+      const cw = canvas.width, ch = canvas.height;
+      const scale = Math.min(cw / iw, ch / ih);
+      const w = iw * scale, h = ih * scale;
+      return { x: (cw - w) / 2, y: (ch - h) / 2, w, h, scale };
+    }
+
+    // Convert canvas coordinates to image pixel coordinates
+    function canvasToImageCoords(cx, cy) {
+      const r = imgRect;
+      if (!r.scale) return { x: cx, y: cy };
+      return {
+        x: (cx - r.x) / r.scale,
+        y: (cy - r.y) / r.scale
+      };
+    }
+
+    // Convert image pixel coordinates to canvas coordinates
+    function imageToCanvasCoords(ix, iy) {
+      const r = imgRect;
+      if (!r.scale) return { x: ix, y: iy };
+      return {
+        x: r.x + ix * r.scale,
+        y: r.y + iy * r.scale
+      };
+    }
+
+    // Get canvas-space points for a polygon (for rendering and hit detection)
+    function getCanvasPoints(points) {
+      return points.map(pt => imageToCanvasCoords(pt.x, pt.y));
+    }
+
+    // Callback: fires whenever a polygon's nodes change, with image-pixel coordinates
+    function onPolygonChange(polyIdx) {
+      const allPolygons = polygons.map((poly, i) => ({
+        index: i,
+        active: i === polyIdx,
+        points: poly.points.map(pt => ({ x: Math.round(pt.x), y: Math.round(pt.y) }))
+      }));
+      console.log('Polygon change — active:', polyIdx, 'all:', allPolygons);
+    }
+
     let polygons = [];         // completed polygons: [{ points: [{x,y},...], color, fillColor }]
     let currentPoints = [];    // points of polygon being drawn
     let dragging = null;       // { type: 'polygon'|'marker', polyIdx, markerIdx?, offsetX?, offsetY?, startPoints? }
@@ -105,7 +152,7 @@
         label: 'Duplicate Polygon', action: (polyIdx) => {
           const p = polygons[polyIdx];
           polygons.push({
-            points: p.points.map(pt => ({ x: pt.x + 20, y: pt.y + 20 })),
+            points: p.points.map(pt => ({ x: pt.x + 30, y: pt.y + 30 })),
             color: p.color,
             fillColor: p.fillColor
           });
@@ -151,10 +198,11 @@
     }
 
     function findMarkerAt(x, y) {
-      // Search top-down (last polygon is on top)
+      // Search top-down (last polygon is on top), compare in canvas space
       for (let i = polygons.length - 1; i >= 0; i--) {
-        for (let j = 0; j < polygons[i].points.length; j++) {
-          if (dist({ x, y }, polygons[i].points[j]) <= MARKER_RADIUS + 2) {
+        const cpts = getCanvasPoints(polygons[i].points);
+        for (let j = 0; j < cpts.length; j++) {
+          if (dist({ x, y }, cpts[j]) <= MARKER_RADIUS + 2) {
             return { polyIdx: i, markerIdx: j };
           }
         }
@@ -164,7 +212,7 @@
 
     function findPolygonAt(x, y) {
       for (let i = polygons.length - 1; i >= 0; i--) {
-        if (pointInPolygon(x, y, polygons[i].points)) return i;
+        if (pointInPolygon(x, y, getCanvasPoints(polygons[i].points))) return i;
       }
       return null;
     }
@@ -181,10 +229,10 @@
 
     function findEdgeAt(x, y) {
       for (let i = polygons.length - 1; i >= 0; i--) {
-        const pts = polygons[i].points;
-        for (let j = 0; j < pts.length; j++) {
-          const k = (j + 1) % pts.length;
-          if (distToSegment(x, y, pts[j].x, pts[j].y, pts[k].x, pts[k].y) <= EDGE_THRESHOLD) {
+        const cpts = getCanvasPoints(polygons[i].points);
+        for (let j = 0; j < cpts.length; j++) {
+          const k = (j + 1) % cpts.length;
+          if (distToSegment(x, y, cpts[j].x, cpts[j].y, cpts[k].x, cpts[k].y) <= EDGE_THRESHOLD) {
             return { polyIdx: i, afterIdx: j };
           }
         }
@@ -196,9 +244,13 @@
     function draw() {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      // Draw background image
-      if (bgImage.complete && bgImage.naturalWidth) {
-        ctx.drawImage(bgImage, 0, 0, canvas.width, canvas.height);
+      // Draw background image (contain fit - no cropping)
+      const r = calcImageRect();
+      if (r) {
+        imgRect = r;
+        ctx.fillStyle = '#111';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bgImage, r.x, r.y, r.w, r.h);
       } else {
         // Fallback grid dots when no image loaded
         ctx.fillStyle = 'rgba(255,255,255,0.04)';
@@ -211,13 +263,13 @@
 
       // Draw completed polygons
       polygons.forEach((poly, pi) => {
-        const pts = poly.points;
-        if (pts.length < 2) return;
+        const cpts = getCanvasPoints(poly.points);
+        if (cpts.length < 2) return;
 
         // Fill
         ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.moveTo(cpts[0].x, cpts[0].y);
+        for (let i = 1; i < cpts.length; i++) ctx.lineTo(cpts[i].x, cpts[i].y);
         ctx.closePath();
         ctx.fillStyle = poly.fillColor;
         ctx.fill();
@@ -228,7 +280,7 @@
         ctx.stroke();
 
         // Markers
-        pts.forEach((pt, mi) => {
+        cpts.forEach((pt, mi) => {
           const isHovered = hoveredMarker && hoveredMarker.polyIdx === pi && hoveredMarker.markerIdx === mi;
           ctx.beginPath();
           ctx.arc(pt.x, pt.y, MARKER_RADIUS, 0, Math.PI * 2);
@@ -242,17 +294,18 @@
 
       // Draw polygon in progress
       if (currentPoints.length > 0) {
+        const cpts = getCanvasPoints(currentPoints);
         ctx.beginPath();
-        ctx.moveTo(currentPoints[0].x, currentPoints[0].y);
-        for (let i = 1; i < currentPoints.length; i++) {
-          ctx.lineTo(currentPoints[i].x, currentPoints[i].y);
+        ctx.moveTo(cpts[0].x, cpts[0].y);
+        for (let i = 1; i < cpts.length; i++) {
+          ctx.lineTo(cpts[i].x, cpts[i].y);
         }
         ctx.strokeStyle = '#ff4444';
         ctx.lineWidth = 2;
         ctx.stroke();
 
         // Markers
-        currentPoints.forEach((pt, i) => {
+        cpts.forEach((pt, i) => {
           // Dark outline for contrast on any background
           ctx.beginPath();
           ctx.arc(pt.x, pt.y, MARKER_RADIUS + 2, 0, Math.PI * 2);
@@ -330,6 +383,7 @@
             poly.points.splice(m.markerIdx, 1);
             hoveredMarker = null;
             draw();
+            onPolygonChange(m.polyIdx);
           }
           return;
         }
@@ -349,45 +403,53 @@
       // Check if clicking on an edge of a completed polygon (add node)
       const edge = findEdgeAt(x, y);
       if (edge) {
-        polygons[edge.polyIdx].points.splice(edge.afterIdx + 1, 0, { x, y });
+        const imgPt = canvasToImageCoords(x, y);
+        polygons[edge.polyIdx].points.splice(edge.afterIdx + 1, 0, imgPt);
         dragging = {
           type: 'marker',
           polyIdx: edge.polyIdx,
           markerIdx: edge.afterIdx + 1
         };
         draw();
+        onPolygonChange(edge.polyIdx);
         return;
       }
 
       // Check if clicking inside a completed polygon (start drag polygon)
       const polyIdx = findPolygonAt(x, y);
       if (polyIdx !== null) {
+        const imgPt = canvasToImageCoords(x, y);
         const pts = polygons[polyIdx].points;
         dragging = {
           type: 'polygon',
           polyIdx,
-          offsetX: x,
-          offsetY: y,
+          offsetX: imgPt.x,
+          offsetY: imgPt.y,
           startPoints: pts.map(p => ({ x: p.x, y: p.y }))
         };
         return;
       }
 
       // Drawing mode - place marker
-      if (currentPoints.length >= 3 && dist({ x, y }, currentPoints[0]) <= CLOSE_THRESHOLD) {
-        // Close the polygon
-        const c = randomColor();
-        polygons.push({
-          points: [...currentPoints],
-          color: c.stroke,
-          fillColor: c.fill
-        });
-        currentPoints = [];
-        draw();
-        return;
+      // Check close threshold in canvas space against first point
+      if (currentPoints.length >= 3) {
+        const firstCanvas = imageToCanvasCoords(currentPoints[0].x, currentPoints[0].y);
+        if (dist({ x, y }, firstCanvas) <= CLOSE_THRESHOLD) {
+          // Close the polygon
+          const c = randomColor();
+          polygons.push({
+            points: [...currentPoints],
+            color: c.stroke,
+            fillColor: c.fill
+          });
+          currentPoints = [];
+          draw();
+          onPolygonChange(polygons.length - 1);
+          return;
+        }
       }
 
-      currentPoints.push({ x, y });
+      currentPoints.push(canvasToImageCoords(x, y));
       draw();
     });
 
@@ -395,11 +457,12 @@
       const x = e.clientX, y = e.clientY;
 
       if (dragging) {
+        const imgPt = canvasToImageCoords(x, y);
         if (dragging.type === 'marker') {
-          polygons[dragging.polyIdx].points[dragging.markerIdx] = { x, y };
+          polygons[dragging.polyIdx].points[dragging.markerIdx] = imgPt;
         } else if (dragging.type === 'polygon') {
-          const dx = x - dragging.offsetX;
-          const dy = y - dragging.offsetY;
+          const dx = imgPt.x - dragging.offsetX;
+          const dy = imgPt.y - dragging.offsetY;
           const pts = polygons[dragging.polyIdx].points;
           dragging.startPoints.forEach((sp, i) => {
             pts[i].x = sp.x + dx;
@@ -431,7 +494,10 @@
     });
 
     canvas.addEventListener('mouseup', () => {
-      dragging = null;
+      if (dragging) {
+        onPolygonChange(dragging.polyIdx);
+        dragging = null;
+      }
     });
 
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
